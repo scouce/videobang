@@ -1,0 +1,1601 @@
+"""Streamlit client for the shot technical selector.
+
+This is a *view*: every number comes from ``video_dsp.selection_service``, so moving a
+slider here and running the CLI with the exported config produce the same ranking.
+
+Run it with:
+
+    .\\.venv\\Scripts\\python.exe -m streamlit run app/ui.py
+
+The client never decodes video. It reads ``ui.json`` and, only when the user changes the
+boundary merge, ``samples.csv.gz``. All measurements are already on disk.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+APP_DIR = Path(__file__).resolve().parent
+if str(APP_DIR) not in sys.path:
+    # `streamlit run app/ui.py` already adds it; AppTest does not always. The client is a
+    # script, not a package, so the sibling modules are imported flat.
+    sys.path.insert(0, str(APP_DIR))
+
+import altair as alt
+import copy_ui as copy_text
+import pandas as pd
+import simple
+import streamlit as st
+import upload
+
+from video_dsp.labels import (
+    REJECT_REASONS,
+    empty_labels,
+    load_labels,
+    record_boundary_label,
+    record_pair_label,
+    record_shot_label,
+    save_labels,
+    shot_labels,
+)
+from video_dsp.metrics_spec import DIMENSION_ORDER
+from video_dsp.selection_service import build_shot_records, recompute
+from video_dsp.shot_detection import distances_from_dicts, rebuild_shots
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNS_DIR = Path(os.environ.get("VIDEO_DSP_RUNS_DIR", ROOT / "out" / "runs"))
+
+STATUS_LABELS = {
+    "selected": "Selected",
+    "passing_unselected": "Passes, not chosen",
+    "rejected_gate": "Rejected by gate",
+    "rejected_floor": "Below quality floor",
+}
+
+STATUS_ORDER = ["selected", "passing_unselected", "rejected_gate", "rejected_floor"]
+
+GATE_LABELS = {
+    "min_sharpness_score": ("Sharpness minimum", "[0,1]", 0.0, 1.0, 0.01),
+    "max_black_clip": ("Max black clip", "fraction [0,1]", 0.0, 1.0, 0.01),
+    "max_white_clip": ("Max white clip", "fraction [0,1]", 0.0, 1.0, 0.01),
+    "max_instability": ("Max instability", "distance [0,1]", 0.0, 1.0, 0.01),
+    "max_jitter_px": ("Max jitter", "px per pair", 0.0, 20.0, 0.1),
+    "min_shot_duration_s": ("Duration minimum", "seconds", 0.0, 10.0, 0.1),
+    "max_shot_duration_s": ("Duration maximum", "seconds", 0.0, 60.0, 0.5),
+}
+
+TARGET_ORDER = (
+    "duration_seconds",
+    "motion_per_second",
+    "pan_speed_px_s",
+    "saturation_mean",
+)
+
+TARGET_LABELS = {
+    "duration_seconds": "Duration",
+    "motion_per_second": "Change per second",
+    "pan_speed_px_s": "Pan speed",
+    "saturation_mean": "Saturation",
+}
+
+
+# --------------------------------------------------------------------------- data
+
+
+@st.cache_data(show_spinner=False)
+def load_ui(path: str, mtime: float) -> dict[str, Any]:
+    """Read ``ui.json``; ``mtime`` keys the cache so a regenerated run is not stale."""
+    del mtime
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def load_image(path: str, mtime: float) -> bytes:
+    """Bytes of an artifact image; ``mtime`` keys the cache to the file on disk."""
+    del mtime
+    return Path(path).read_bytes()
+
+
+@st.cache_data(show_spinner="Loading samples…")
+def load_samples(path: str) -> list[dict[str, Any]]:
+    """Rebuild the sample list from ``samples.csv.gz`` (metrics + histogram)."""
+    frame = pd.read_csv(path)
+    histogram_columns = [column for column in frame.columns if column.startswith("hist_")]
+    metric_columns = [
+        column
+        for column in frame.columns
+        if column not in {"frame_index", "timestamp_seconds"}
+        and not column.startswith("hist_")
+    ]
+    histograms = frame[histogram_columns].to_numpy(dtype=float)
+    metrics = frame[metric_columns].to_numpy(dtype=float)
+    frame_indices = frame["frame_index"].to_numpy(dtype=int)
+    timestamps = frame["timestamp_seconds"].to_numpy(dtype=float)
+
+    samples: list[dict[str, Any]] = []
+    for position in range(len(frame)):
+        sample_metrics = dict(zip(metric_columns, metrics[position].tolist(), strict=False))
+        sample_metrics["histogram"] = histograms[position]
+        samples.append(
+            {
+                "frame_index": int(frame_indices[position]),
+                "timestamp_seconds": float(timestamps[position]),
+                "metrics": sample_metrics,
+            }
+        )
+    return samples
+
+
+def find_runs() -> list[Path]:
+    if not RUNS_DIR.exists():
+        return []
+    return sorted(
+        (path.parent for path in RUNS_DIR.glob("*/ui.json")),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+
+
+# ----------------------------------------------------------------------- preferences
+
+
+def default_preferences(document: dict[str, Any]) -> dict[str, Any]:
+    config = document["config"]
+    return {
+        "preset": config["preset"],
+        "weights": {
+            name: float(config["score_weights"].get(name, 0.0))
+            for name in DIMENSION_ORDER
+        },
+        "gates": {
+            key: float(config["hard_gates"][key])
+            for key in GATE_LABELS
+            if key in config["hard_gates"]
+        },
+        "targets": copy.deepcopy(config["targets"]),
+        "floor": copy.deepcopy(config["quality_floor"]),
+        "diversity": copy.deepcopy(config["diversity"]),
+        "top_n": int(config["top_n"]),
+        "merge_similarity": float(
+            config.get("shot_detection", {}).get("merge_similarity", 1.0)
+        ),
+        "normalization_method": config["normalization"]["method"],
+    }
+
+
+def apply_preset(document: dict[str, Any], name: str) -> None:
+    preset = document["presets"][name]
+    preferences = st.session_state["prefs"]
+    preferences["weights"] = {
+        dimension: float(preset["weights"].get(dimension, 0.0))
+        for dimension in DIMENSION_ORDER
+    }
+    preferences["targets"] = copy.deepcopy(preset["targets"])
+    preferences["floor"] = copy.deepcopy(preset["quality_floor"])
+    preferences["normalization_method"] = preset["normalization_method"]
+    preferences["preset"] = name
+    # Gates a preset tightens or relaxes are part of its meaning; merge only those
+    # the technical sliders expose so a preset never injects a gate silently.
+    for gate, value in preset.get("hard_gates", {}).items():
+        if gate in GATE_LABELS and gate in preferences["gates"]:
+            preferences["gates"][gate] = float(value)
+    st.session_state["gen"] += 1
+
+
+def reset_preferences(document: dict[str, Any]) -> None:
+    """Back to the run's own config: the simple view must never keep stale knobs."""
+    st.session_state["prefs"] = default_preferences(document)
+    st.session_state["gen"] = st.session_state.get("gen", 0) + 1
+    st.session_state.pop("simple_focus", None)
+    st.session_state["simple_page"] = 0
+
+
+def build_config(document: dict[str, Any], preferences: dict[str, Any]) -> dict[str, Any]:
+    config = json.loads(json.dumps(document["config"]))
+    config["preset"] = preferences["preset"]
+    config["preset_label"] = document["presets"][preferences["preset"]]["label"]
+    config["score_weights"] = dict(preferences["weights"])
+    config["hard_gates"].update(preferences["gates"])
+    config["targets"] = copy.deepcopy(preferences["targets"])
+    config["quality_floor"] = dict(preferences["floor"])
+    config["preset_hard_gates"] = dict(
+        document["presets"][preferences["preset"]].get("hard_gates", {})
+    )
+    config["diversity"] = dict(preferences["diversity"])
+    config["top_n"] = int(preferences["top_n"])
+    config["shot_detection"]["merge_similarity"] = float(preferences["merge_similarity"])
+    config["normalization"]["method"] = preferences["normalization_method"]
+    return config
+
+
+def compute_result(
+    document: dict[str, Any],
+    config: dict[str, Any],
+    preferences: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Recompute the ranking, rebuilding shots only when the merge threshold moved."""
+    merge = float(preferences["merge_similarity"])
+    samples_path = document["artifacts"].get("samples_csv")
+    distances = document.get("distances") or []
+    if merge >= 0.9995 or not samples_path or not distances:
+        return recompute(document["shots"], config), None
+
+    samples = load_samples(samples_path)
+    shots, evidence = rebuild_shots(
+        samples,
+        document.get("boundary_positions", []),
+        merge_similarity=merge,
+        min_duration=float(config["hard_gates"]["min_shot_duration_s"]),
+        max_duration=float(config["hard_gates"]["max_shot_duration_s"]),
+    )
+    records = build_shot_records(shots, distances_from_dicts(distances), config)
+    return recompute(records, config), evidence
+
+
+# ---------------------------------------------------------------------------- utils
+
+
+def shots_frame(result: dict[str, Any], catalog: dict[str, Any]) -> pd.DataFrame:
+    rows = []
+    for shot in result["shots"]:
+        row = {
+            "rank": shot.get("rank"),
+            "shot": shot["shot_id"],
+            "start": round(shot["start_time_seconds"], 2),
+            "end": round(shot["end_time_seconds"], 2),
+            "dur": round(shot["duration_seconds"], 2),
+            "total": round(shot["total_score"], 4),
+        }
+        for dimension in DIMENSION_ORDER:
+            row[catalog[dimension]["label"]] = round(
+                shot["dimension_scores"][dimension], 3
+            )
+        row["status"] = STATUS_LABELS.get(shot["status"], shot["status"])
+        row["reason"] = shot.get("selection_reason", "")
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def labels_path_for(document: dict[str, Any]) -> Path:
+    existing = document["artifacts"].get("labels_json")
+    if existing:
+        return Path(existing)
+    return Path(document["artifacts"]["run_dir"]) / "labels.json"
+
+
+def current_labels(document: dict[str, Any]) -> dict[str, Any]:
+    path = labels_path_for(document)
+    if path.exists():
+        try:
+            return load_labels(path)
+        except Exception as exc:  # noqa: BLE001 - surfaced to the user, never hidden
+            st.warning(f"Could not read {path.name}: {exc}. Starting from scratch.")
+    return empty_labels(
+        annotator="local",
+        video={
+            "path": document["source"].get("path"),
+            "file_hash_sha256": document["source"].get("file_hash_sha256"),
+        },
+    )
+
+
+def persist_label(document: dict[str, Any], mutate) -> None:
+    labels = current_labels(document)
+    mutate(labels)
+    save_labels(labels, labels_path_for(document))
+    st.toast("Label saved", icon="✅")
+
+
+def component_rows(
+    shot: dict[str, Any], normalization: dict[str, Any]
+) -> list[dict[str, Any]]:
+    rows = []
+    for dimension in DIMENSION_ORDER:
+        entry = normalization[dimension]
+        scored = shot["component_scores"].get(dimension, {})
+        for group in ("components", "fallback_components"):
+            for component_id, component in entry[group].items():
+                if component_id not in scored:
+                    continue
+                metric = component["metric"]
+                raw = shot["metrics"].get(metric)
+                rows.append(
+                    {
+                        "dimension": entry["label"],
+                        "component": component["label"],
+                        "variable": metric,
+                        "unit": component["unit"],
+                        "raw": None if raw is None else round(float(raw), 4),
+                        "normalized": round(float(scored[component_id]), 4),
+                        "mode": component["mode"],
+                        "method": component["method"],
+                        "min": round(float(component["low"]), 4),
+                        "max": round(float(component["high"]), 4),
+                        "source": component["source"],
+                    }
+                )
+    return rows
+
+
+def warning_banner(document: dict[str, Any], result: dict[str, Any]) -> None:
+    calibration = document["config"]["hard_gates"].get("calibration", "")
+    warnings = list(result.get("warnings", [])) + list(document.get("warnings", []))
+    unique = list(dict.fromkeys(warnings))
+    evaluation = document.get("evaluation")
+    if isinstance(evaluation, dict) and evaluation.get("status") == "ok":
+        metrics = evaluation.get("metrics", {})
+        precision = metrics.get("precision_at_n")
+        pairwise = (evaluation.get("pairwise") or {}).get("accuracy")
+        pieces = []
+        if precision is not None:
+            pieces.append(f"precision@N = {precision:.2f}")
+        if pairwise is not None:
+            pieces.append(f"hit pairs = {pairwise:.0%}")
+        headline = ", ".join(pieces) if pieces else "no measurement available"
+        st.info(
+            f"Calibration **measured against your labels**: {headline}. Thresholds stay "
+            "`initial_uncalibrated` until they are promoted; see *Summary* "
+            "for details and to decide whether to promote them."
+        )
+    elif calibration == "initial_uncalibrated":
+        st.info(
+            "Thresholds **uncalibrated** (`initial_uncalibrated`). The numbers are "
+            "consistent with each other, but not validated against human judgement. "
+            "Label shots in *Ranking and gates* and re-run the CLI with `--labels` "
+            "to measure how close they are."
+        )
+    with st.expander(f"Run warnings ({len(unique)})", expanded=False):
+        if not unique:
+            st.caption("No warnings.")
+        for warning in unique:
+            st.markdown(f"- `{warning}`")
+
+
+def clear_shot_focus() -> None:
+    st.session_state.pop("simple_focus", None)
+
+
+@st.dialog("Shot details", width="large", on_dismiss=clear_shot_focus)
+def shot_dialog(
+    document: dict[str, Any], result: dict[str, Any], shot_id: str
+) -> None:
+    shot_detail_panel(document, result, shot_id)
+
+
+def shot_detail_panel(
+    document: dict[str, Any], result: dict[str, Any], shot_id: str
+) -> None:
+    """Plain-language card for one shot, with the full evidence one click away."""
+    shot = next((item for item in result["shots"] if item["shot_id"] == shot_id), None)
+    if shot is None:
+        st.info("That shot no longer exists with the current configuration.")
+        return
+
+    title, close = st.columns([5, 1])
+    title.subheader(f"Shot {shot_id}")
+    if close.button("Close", width="stretch", key="simple_detail_close"):
+        clear_shot_focus()
+        st.rerun()
+
+    st.caption(
+        f"Starts at {copy_text.clock(shot['start_time_seconds'])} and lasts "
+        f"{copy_text.duration_label(shot['duration_seconds'])}."
+    )
+    icon, text = copy_text.status_chip(shot["status"])
+    st.markdown(f"{icon} **{text}**")
+    if shot["status"] in {"rejected_gate", "rejected_floor"}:
+        st.caption(f"Reason: {copy_text.discard_reason(shot)}.")
+    st.markdown(
+        copy_text.why_sentence(shot, shot.get("score_weights_effective", {}))
+        + " The explanation is derived from the ranking; it is not an artistic judgement."
+    )
+
+    download = simple.download_of(shot)
+    preview = simple.preview_of(shot)
+    left, right = st.columns([3, 2])
+    with left:
+        if preview:
+            st.image(
+                preview,
+                caption=(
+                    f"Chosen frame at "
+                    f"{copy_text.clock(shot['selected_frame_timestamp'])}. "
+                    f"Rule: {shot.get('selected_frame_rule', 'sharpest')}."
+                ),
+                width=420,
+            )
+        else:
+            st.info(
+                "This shot has no preview in this run. Representative frames are "
+                "written when it is generated; re-run the CLI to see it."
+            )
+    with right:
+        if download:
+            path, mime, label = download
+            suffix = Path(path).suffix
+            st.download_button(
+                label,
+                data=simple.file_bytes(path, Path(path).stat().st_mtime),
+                file_name=f"{shot_id}_{simple.file_stamp(shot)}{suffix}",
+                mime=mime,
+                width="stretch",
+                key=f"simple_detail_dl_{shot_id}",
+            )
+        failures = shot.get("failed_gates") or []
+        if failures:
+            st.markdown("**Filters it failed**")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "filter": item["gate"],
+                            "value": item.get("value"),
+                            "threshold": item.get("threshold"),
+                        }
+                        for item in failures
+                    ]
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+        else:
+            st.markdown("**Filters**")
+            st.caption("Passed all active filters.")
+        score = f"{shot.get('total_score', 0):.3f}"
+        st.caption(f"Total score: {score} out of 1.")
+
+    with st.expander("View technical detail (variables, units and normalisation)"):
+        st.dataframe(
+            pd.DataFrame(component_rows(shot, result["normalization"])),
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(
+            "Each row declares variable, unit, raw value, normalised value and the "
+            "range used. Missing values appear as \"not available\"."
+        )
+
+
+# ----------------------------------------------------------------------------- app
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="Shot selector",
+        page_icon="🎬",
+        layout="wide",
+    )
+
+    runs = find_runs()
+    if not runs:
+        st.title("Shot selector")
+        if st.session_state.get("upload_job") is not None:
+            upload.run_pending_job()
+            st.stop()
+        st.info(
+            "No analysis yet. Upload a video or provide its path to "
+            "get started; you can also run the CLI by hand."
+        )
+        upload.render_panel()
+        st.stop()
+
+    st.sidebar.title("🎬 Shot selector")
+    mode = st.sidebar.radio(
+        "View",
+        ["Simple", "Technical"],
+        index=0,
+        horizontal=True,
+        key="ui_mode",
+        help=(
+            "Simple: just the essentials, with the photos and their downloads. "
+            "Technical: all the weights, gates and evidence."
+        ),
+    )
+    run_labels = {path: f"{path.name}" for path in runs}
+    pending = st.session_state.pop("pending_run", None)
+    if pending is not None:
+        wanted = Path(pending).resolve()
+        for path in runs:
+            if path.resolve() == wanted:
+                # Set the widget state so the newly finished run is the one shown.
+                st.session_state["run_select"] = path
+                break
+    selected_run = st.sidebar.selectbox(
+        "Run",
+        options=runs,
+        format_func=lambda path: run_labels[path],
+        index=0,
+        key="run_select",
+    )
+    ui_path = selected_run / "ui.json"
+    document = load_ui(str(ui_path), ui_path.stat().st_mtime)
+
+    if st.session_state.get("run_path") != str(selected_run):
+        st.session_state["run_path"] = str(selected_run)
+        st.session_state["prefs"] = default_preferences(document)
+        st.session_state["gen"] = st.session_state.get("gen", 0) + 1
+        st.session_state.pop("shot_choice", None)
+        st.session_state.pop("simple_focus", None)
+        st.session_state["simple_page"] = 0
+
+    preferences = st.session_state["prefs"]
+    generation = st.session_state.get("gen", 0)
+
+    source = document["source"]
+    st.sidebar.caption(
+        f"`{Path(source.get('path', '?')).name}` · "
+        f"{source.get('duration_seconds', 0):.1f}s · "
+        f"{source.get('width')}×{source.get('height')} · "
+        f"{source.get('codec')}"
+    )
+
+    config = build_config(document, preferences)
+    if mode == "Simple":
+        simple.render_sidebar(
+            document,
+            preferences,
+            generation,
+            apply_preset=lambda name: apply_preset(document, name),
+            reset=lambda: reset_preferences(document),
+        )
+    else:
+        render_sidebar(document, preferences, generation)
+
+    config = build_config(document, preferences)
+    with st.spinner("Recomputing ranking…"):
+        result, rebuild_evidence = compute_result(document, config, preferences)
+
+    if st.session_state.get("upload_job") is not None:
+        upload.run_pending_job()
+
+    if mode == "Simple":
+        st.title("Your photos")
+        with st.expander("➕ Analyse another video", expanded=False):
+            upload.render_panel()
+        warning_banner(document, result)
+        simple.render_results(document, result, config)
+        if st.session_state.get("simple_focus"):
+            shot_dialog(document, result, st.session_state["simple_focus"])
+        return
+
+    header(document, result)
+    with st.expander("➕ Analyse another video", expanded=False):
+        upload.render_panel()
+    warning_banner(document, result)
+
+    tabs = st.tabs(
+        [
+            "Calibration",
+            "Ranking and gates",
+            "Boundaries",
+            "Distributions",
+            "Summary",
+            "Audit",
+        ]
+    )
+    with tabs[0]:
+        tab_calibration(document, result, preferences, generation)
+    with tabs[1]:
+        tab_ranking(document, result)
+    with tabs[2]:
+        tab_boundaries(document, result, preferences, generation, rebuild_evidence)
+    with tabs[3]:
+        tab_distributions(document, result)
+    with tabs[4]:
+        tab_summary(document, result)
+    with tabs[5]:
+        tab_audit(document, result, config)
+
+
+def header(document: dict[str, Any], result: dict[str, Any]) -> None:
+    summary = result["summary"]
+    columns = st.columns(5)
+    columns[0].metric("Shots", summary["total_shots"])
+    columns[1].metric("Passed gates", summary["passed_gates"])
+    columns[2].metric("Selected", summary["selected"])
+    columns[3].metric("Rejected", summary["rejected_gate"] + summary["rejected_floor"])
+    columns[4].metric("Top score", f"{summary['top_score']:.3f}")
+    st.caption(
+        f"Preset `{result['preferences']['preset']}` · "
+        f"normalisation `{result['preferences']['normalization_method']}` · "
+        f"diversity `{summary['diversity_weight']:.2f}` · "
+        f"config `{document['config_hash'][:18]}…`"
+    )
+
+
+def render_sidebar(
+    document: dict[str, Any], preferences: dict[str, Any], generation: int
+) -> None:
+    st.sidebar.divider()
+    st.sidebar.subheader("Preset")
+
+    preset_names = list(document["presets"])
+    current = preferences["preset"]
+    index = preset_names.index(current) if current in preset_names else 0
+    choice = st.sidebar.selectbox(
+        "Base preference", preset_names, index=index, key="preset_select"
+    )
+    st.sidebar.caption(document["presets"][choice]["description"])
+    chosen = document["presets"][choice]
+    dominant = max(chosen["weights"], key=lambda name: chosen["weights"][name])
+    band = chosen["targets"].get("duration_seconds", {})
+    st.sidebar.caption(
+        f"Dominant dimension: **{dominant}** · "
+        f"duration band {band.get('low', 0):g}–{band.get('high', 0):g} s · "
+        f"normalisation {chosen['normalization_method']}."
+    )
+    if st.sidebar.button("Apply preset", width="stretch"):
+        apply_preset(document, choice)
+        st.rerun()
+    normalize = st.sidebar.toggle(
+        "Normalise per video (p5-p95)",
+        value=preferences["normalization_method"] == "per_video_percentile",
+        key=f"norm_toggle_{generation}",
+        help=(
+            "Enabled: ranges come from this video's distribution. "
+            "Disabled: absolute ranges from the config (reproduces balanced_v1)."
+        ),
+    )
+    preferences["normalization_method"] = (
+        "per_video_percentile" if normalize else "absolute"
+    )
+
+    st.sidebar.divider()
+    st.sidebar.subheader("Weights")
+    total = 0.0
+    for dimension in DIMENSION_ORDER:
+        label = document["dimension_catalog"][dimension]["label"]
+        preferences["weights"][dimension] = st.sidebar.slider(
+            label,
+            min_value=0.0,
+            max_value=1.0,
+            value=float(preferences["weights"][dimension]),
+            step=0.01,
+            key=f"w_{dimension}_{generation}",
+            help=document["dimension_catalog"][dimension]["description"],
+        )
+        total += preferences["weights"][dimension]
+    if total <= 0:
+        st.sidebar.error("All weights are zero.")
+    else:
+        st.sidebar.caption(f"Weight total: {total:.2f} (renormalised to 1.0)")
+
+    st.sidebar.divider()
+    st.sidebar.subheader("Selection")
+    shot_total = max(1, len(document["shots"]))
+    preferences["top_n"] = st.sidebar.number_input(
+        "Top-N",
+        min_value=1,
+        max_value=shot_total,
+        value=min(max(1, int(preferences["top_n"])), shot_total),
+        step=1,
+        key=f"topn_{generation}",
+    )
+    preferences["diversity"]["enabled"] = st.sidebar.toggle(
+        "Penalise duplicates (MMR)",
+        value=bool(preferences["diversity"].get("enabled", True)),
+        key=f"div_on_{generation}",
+        help="Pushes shots nearly identical to an already chosen one out of the Top-N.",
+    )
+    preferences["diversity"]["weight"] = st.sidebar.slider(
+        "Diversity strength",
+        min_value=0.0,
+        max_value=0.9,
+        value=float(preferences["diversity"].get("weight", 0.25)),
+        step=0.05,
+        key=f"div_w_{generation}",
+        disabled=not preferences["diversity"]["enabled"],
+    )
+
+    st.sidebar.divider()
+    with st.sidebar.expander("Gates", expanded=False):
+        for key, (label, unit, low, high, step) in GATE_LABELS.items():
+            if key not in preferences["gates"]:
+                continue
+            preferences["gates"][key] = st.number_input(
+                f"{label} ({unit})",
+                min_value=low,
+                max_value=high,
+                value=float(preferences["gates"][key]),
+                step=step,
+                key=f"gate_{key}_{generation}",
+            )
+
+    with st.sidebar.expander("Target bands", expanded=False):
+        st.caption(
+            "Inside the band the score is 1.0; outside it falls linearly "
+            "according to the margin."
+        )
+        for target in TARGET_ORDER:
+            band = preferences["targets"].get(target)
+            if not band:
+                continue
+            columns = st.columns(2)
+            band["low"] = columns[0].number_input(
+                f"{TARGET_LABELS[target]} min.",
+                value=float(band["low"]),
+                step=0.5 if target == "duration_seconds" else 0.05,
+                key=f"tgt_lo_{target}_{generation}",
+            )
+            band["high"] = columns[1].number_input(
+                f"{TARGET_LABELS[target]} max.",
+                value=float(band["high"]),
+                step=0.5 if target == "duration_seconds" else 0.05,
+                key=f"tgt_hi_{target}_{generation}",
+            )
+            band["falloff"] = st.number_input(
+                f"{TARGET_LABELS[target]} falloff",
+                min_value=0.01,
+                value=float(band.get("falloff", 0.5)),
+                step=0.05,
+                key=f"tgt_fo_{target}_{generation}",
+            )
+
+    with st.sidebar.expander("Quality floor", expanded=False):
+        preferences["floor"]["enabled"] = st.checkbox(
+            "Enabled",
+            value=bool(preferences["floor"].get("enabled", True)),
+            key=f"floor_on_{generation}",
+        )
+        preferences["floor"]["min_total_score"] = st.slider(
+            "Score minimum",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(preferences["floor"].get("min_total_score", 0.25)),
+            step=0.01,
+            key=f"floor_v_{generation}",
+            disabled=not preferences["floor"]["enabled"],
+        )
+
+    st.sidebar.divider()
+    if st.sidebar.button("Reset", width="stretch"):
+        st.session_state["prefs"] = default_preferences(document)
+        st.session_state["gen"] = generation + 1
+        st.rerun()
+
+    st.sidebar.download_button(
+        "Download config (JSON)",
+        data=json.dumps(build_config(document, preferences), indent=2, ensure_ascii=False),
+        file_name="config_overrides.json",
+        mime="application/json",
+        width="stretch",
+        help="Pass it to the CLI with --config to reproduce this ranking exactly.",
+    )
+
+
+# ------------------------------------------------------------------------- tab: calib
+
+
+def tab_calibration(
+    document: dict[str, Any],
+    result: dict[str, Any],
+    preferences: dict[str, Any],
+    generation: int,
+) -> None:
+    selected = result["selected"]
+    base_ids = [shot["shot_id"] for shot in document["selected"]]
+    now_ids = [shot["shot_id"] for shot in selected]
+    entered = [shot_id for shot_id in now_ids if shot_id not in base_ids]
+    dropped = [shot_id for shot_id in base_ids if shot_id not in now_ids]
+    reordered = not entered and not dropped and now_ids != base_ids
+
+    st.subheader("What you are rewarding")
+    left, right = st.columns([3, 2])
+
+    with left:
+        weights = pd.DataFrame(
+            {
+                "dimension": [
+                    document["dimension_catalog"][dimension]["label"]
+                    for dimension in DIMENSION_ORDER
+                ],
+                "weight": [preferences["weights"][dimension] for dimension in DIMENSION_ORDER],
+                "mean score of chosen": [
+                    _mean([shot["dimension_scores"][dimension] for shot in selected])
+                    for dimension in DIMENSION_ORDER
+                ],
+            }
+        )
+        weights["contribution"] = weights["weight"] * weights["mean score of chosen"]
+        chart = (
+            alt.Chart(weights)
+            .mark_bar()
+            .encode(
+                x=alt.X("contribution:Q", title="contribution to score (weight × mean score)"),
+                y=alt.Y("dimension:N", sort="-x", title=None),
+                tooltip=["dimension", "weight", "mean score of chosen", "contribution"],
+            )
+            .properties(height=260)
+        )
+        st.altair_chart(chart, width="stretch")
+        st.caption(
+            "Contribution explains why the current Top-N wins. If a low-weight dimension "
+            "dominates the contribution, the mean score of the chosen shots is high and the "
+            "weight is not the problem."
+        )
+
+    with right:
+        st.metric(
+            "Changes versus the CLI run",
+            len(entered) + len(dropped),
+            help="Shots entering or leaving the Top-N with your current weights.",
+        )
+        if entered or dropped:
+            rank_of = {shot["shot_id"]: shot["rank"] for shot in selected}
+            rows = [
+                {"move": "in", "shot": shot_id, "rank": rank_of[shot_id]}
+                for shot_id in entered
+            ]
+            rows.extend(
+                {"move": "out", "shot": shot_id, "rank": None}
+                for shot_id in dropped
+            )
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        elif reordered:
+            st.caption("Same set of shots, different order.")
+        else:
+            st.caption("Identical to the saved run.")
+
+    st.divider()
+    st.subheader("Top-N with your weights")
+    table = shots_frame(result, document["dimension_catalog"])
+    table = table[table["rank"].notna()].sort_values("rank")
+    st.dataframe(table, hide_index=True, width="stretch")
+
+    st.divider()
+    left, right = st.columns([1, 1])
+    with left:
+        st.subheader("Shot card")
+        options = [shot["shot_id"] for shot in result["shots"]]
+        chosen = st.selectbox("Shot", options, key=f"cal_shot_{generation}")
+        shot = next(item for item in result["shots"] if item["shot_id"] == chosen)
+        st.dataframe(
+            pd.DataFrame(component_rows(shot, result["normalization"])),
+            hide_index=True,
+            width="stretch",
+        )
+    with right:
+        st.subheader("Representative frame")
+        download = simple.download_of(shot)
+        if download:
+            path, mime, label = download
+            st.image(path, width="stretch")
+            st.caption(
+                f"{shot['shot_id']} · t={shot['selected_frame_timestamp']:.2f}s · "
+                f"rule: `{shot.get('selected_frame_rule', 'sharpest')}`"
+            )
+            st.download_button(
+                f"{label} ({Path(path).suffix.lstrip('.')}, "
+                f"{Path(path).stat().st_size / 1e6:.1f} MB)",
+                data=load_image(path, Path(path).stat().st_mtime),
+                file_name=f"{shot['shot_id']}_{simple.file_stamp(shot)}{Path(path).suffix}",
+                mime=mime,
+                width="stretch",
+                key=f"download_frame_{generation}_{shot['shot_id']}",
+            )
+            st.caption(f"File: `{path}`")
+        else:
+            st.info(
+                "This shot has no exported frame with the current cut. Representatives "
+                "are written when the run is generated; if you changed boundary merging, "
+                "re-run the CLI with that `--merge-similarity` to export them."
+            )
+
+    st.divider()
+    calibration_pairs(document, result)
+
+
+def calibration_pairs(document: dict[str, Any], result: dict[str, Any]) -> None:
+    st.subheader("Pair comparison (level B)")
+    st.caption(
+        "Choose which of the two shots is better for you. It is the signal that reveals "
+        "whether the weights are wrong: not applied alone, saved in labels.json and measured."
+    )
+    labels = current_labels(document)
+    shot_ids = [shot["shot_id"] for shot in result["shots"]]
+    if len(shot_ids) < 2:
+        st.info("At least two shots are needed.")
+        return
+
+    left, right = st.columns(2)
+    with left:
+        option_a = st.selectbox("Shot A", shot_ids, index=0, key="pair_a")
+    with right:
+        option_b = st.selectbox(
+            "Shot B",
+            shot_ids,
+            index=min(1, len(shot_ids) - 1),
+            key="pair_b",
+        )
+    if option_a == option_b:
+        st.warning("Choose two different shots.")
+        return
+
+    columns = st.columns(4)
+    if columns[0].button("Wins A", width="stretch", key="pair_pick_a"):
+        persist_label(
+            document,
+            lambda document_labels: record_pair_label(
+                document_labels, a=option_a, b=option_b, winner="a"
+            ),
+        )
+        st.rerun()
+    if columns[1].button("Wins B", width="stretch", key="pair_pick_b"):
+        persist_label(
+            document,
+            lambda document_labels: record_pair_label(
+                document_labels, a=option_b, b=option_a, winner="a"
+            ),
+        )
+        st.rerun()
+    if columns[2].button("Tie", width="stretch", key="pair_pick_tie"):
+        persist_label(
+            document,
+            lambda document_labels: record_pair_label(
+                document_labels, a=option_a, b=option_b, winner="tie"
+            ),
+        )
+        st.rerun()
+
+    scores = {shot["shot_id"]: shot["total_score"] for shot in result["shots"]}
+    pair_rows = []
+    correct = 0
+    compared = 0
+    for pair in labels.get("pairs", []):
+        a_score = scores.get(pair["a"])
+        b_score = scores.get(pair["b"])
+        if a_score is None or b_score is None:
+            continue
+        predicted = "a" if a_score > b_score else ("b" if b_score > a_score else "tie")
+        if pair["winner"] != "tie":
+            compared += 1
+            correct += int(predicted == pair["winner"])
+        pair_rows.append(
+            {
+                "A": pair["a"],
+                "B": pair["b"],
+                "your choice": pair["winner"],
+                "score A": round(a_score, 4),
+                "score B": round(b_score, 4),
+                "matches": predicted == pair["winner"],
+            }
+        )
+    if compared:
+        st.metric(
+            "Agreement of the current weights",
+            f"{correct / compared:.0%}",
+            help=f"{correct} of {compared} pairs ordered the same as you.",
+        )
+    if pair_rows:
+        st.dataframe(pd.DataFrame(pair_rows), hide_index=True, width="stretch")
+    else:
+        st.caption("No labelled pairs yet.")
+
+
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+# ----------------------------------------------------------------------- tab: ranking
+
+
+def tab_ranking(document: dict[str, Any], result: dict[str, Any]) -> None:
+    st.subheader("All shots")
+    table = shots_frame(result, document["dimension_catalog"])
+    table["status_raw"] = [shot["status"] for shot in result["shots"]]
+
+    statuses = st.multiselect(
+        "Filter by status",
+        options=STATUS_ORDER,
+        default=STATUS_ORDER,
+        format_func=lambda value: STATUS_LABELS[value],
+    )
+    filtered = table[table["status_raw"].isin(statuses)].drop(columns=["status_raw"])
+    st.caption(f"{len(filtered)} of {len(table)} shots.")
+    st.dataframe(filtered, hide_index=True, width="stretch")
+
+    st.divider()
+    st.subheader("Detail and gates")
+    options = [shot["shot_id"] for shot in result["shots"]]
+    chosen = st.selectbox("Shot", options, key="rank_shot")
+    shot = next(item for item in result["shots"] if item["shot_id"] == chosen)
+
+    columns = st.columns(4)
+    columns[0].metric("Total score", f"{shot['total_score']:.4f}")
+    columns[1].metric("Status", STATUS_LABELS.get(shot["status"], shot["status"]))
+    columns[2].metric("Duration", f"{shot['duration_seconds']:.2f}s")
+    columns[3].metric("Stability via", shot.get("stability_source", "translation"))
+
+    if shot["failed_gates"]:
+        st.error(
+            "Rejected by: "
+            + ", ".join(failure["gate"] for failure in shot["failed_gates"])
+        )
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "gate": failure["gate"],
+                        "value": round(failure["value"], 4),
+                        "threshold": round(failure["threshold"], 4),
+                        "interpretation": failure["interpretation"],
+                    }
+                    for failure in shot["failed_gates"]
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.success("Passes all gates.")
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Raw metrics**")
+        rows = [
+            {
+                "variable": key,
+                "label": document["field_catalog"].get(key, {}).get("label", key),
+                "value": round(float(value), 5),
+                "unit": document["field_catalog"].get(key, {}).get("unit", ""),
+            }
+            for key, value in sorted(shot["metrics"].items())
+        ]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=320)
+    with right:
+        st.markdown("**Normalised and where it comes from**")
+        st.dataframe(
+            pd.DataFrame(component_rows(shot, result["normalization"])),
+            hide_index=True,
+            width="stretch",
+            height=320,
+        )
+
+    st.divider()
+    annotation_panel(document, shot)
+
+
+def annotation_panel(document: dict[str, Any], shot: dict[str, Any]) -> None:
+    st.subheader("Annotation (level A)")
+    labels = current_labels(document)
+    existing = shot_labels(labels).get(shot["shot_id"], {})
+    current = existing.get("verdict", "unlabeled")
+
+    reason = st.selectbox(
+        "Discard reason",
+        REJECT_REASONS,
+        key=f"reason_{shot['shot_id']}",
+        index=REJECT_REASONS.index(existing["reason"])
+        if existing.get("reason") in REJECT_REASONS
+        else 0,
+    )
+
+    columns = st.columns(4)
+    if columns[0].button(
+        "Keep", width="stretch", type="primary", key=f"keep_{shot['shot_id']}"
+    ):
+        persist_label(
+            document,
+            lambda document_labels: record_shot_label(
+                document_labels, shot_id=shot["shot_id"], verdict="keep"
+            ),
+        )
+        st.rerun()
+    if columns[1].button("Discard", width="stretch", key=f"reject_{shot['shot_id']}"):
+        persist_label(
+            document,
+            lambda document_labels: record_shot_label(
+                document_labels,
+                shot_id=shot["shot_id"],
+                verdict="reject",
+                reason=reason,
+            ),
+        )
+        st.rerun()
+    if columns[2].button("Doubtful", width="stretch", key=f"unsure_{shot['shot_id']}"):
+        persist_label(
+            document,
+            lambda document_labels: record_shot_label(
+                document_labels, shot_id=shot["shot_id"], verdict="unsure"
+            ),
+        )
+        st.rerun()
+
+    st.caption(f"Current label: **{current}**")
+
+
+# ---------------------------------------------------------------------- tab: edgers
+
+
+def tab_boundaries(
+    document: dict[str, Any],
+    result: dict[str, Any],
+    preferences: dict[str, Any],
+    generation: int,
+    rebuild_evidence: dict[str, Any] | None,
+) -> None:
+    st.subheader("Over-segmentation")
+    st.caption(
+        "Merges nearly identical adjacent shots. Truly recomputed: rebuilds "
+        "shots from the samples and measures again; it does not approximate."
+    )
+    has_samples = bool(document["artifacts"].get("samples_csv")) and bool(
+        document.get("distances")
+    )
+    preferences["merge_similarity"] = st.slider(
+        "Minimum similarity to merge (Bhattacharyya)",
+        min_value=0.90,
+        max_value=1.0,
+        value=float(preferences["merge_similarity"]),
+        step=0.005,
+        key=f"merge_{generation}",
+        disabled=not has_samples,
+        help="1.0 disables merging. 0.98 merges only nearly identical shots.",
+    )
+    if not has_samples:
+        st.warning(
+            "This run has no samples.csv.gz or distances; regenerate with artifacts "
+            "enabled to use the merge control."
+        )
+
+    detection = document.get("boundary_detection", {})
+    columns = st.columns(4)
+    columns[0].metric("Detected boundaries", len(document.get("boundary_positions", [])))
+    columns[1].metric("MAD threshold", f"{detection.get('threshold', 0.0):.4f}")
+    columns[2].metric("Current shots", result["summary"]["total_shots"])
+    if rebuild_evidence:
+        columns[3].metric(
+            "Shots before merging",
+            rebuild_evidence["shots_built"],
+            delta=result["summary"]["total_shots"] - rebuild_evidence["shots_built"],
+        )
+    else:
+        columns[3].metric("Merge", "disabled")
+
+    candidates = detection.get("peaks_before_prominence")
+    rejected_peaks = detection.get("rejected_peaks", [])
+    if candidates is not None:
+        st.caption(
+            f"Candidate peaks: **{candidates}** · discarded by low prominence: "
+            f"**{len(rejected_peaks)}** · required factor: "
+            f"{detection.get('prominence_ratio', 0.0):.2f}× over the local median "
+            f"(radius {detection.get('prominence_radius', 'not available')} samples, "
+            f"guard {detection.get('prominence_guard', 'not available')}). A peak "
+            "inside sustained motion is not a content change."
+        )
+        if rejected_peaks:
+            with st.expander("Discarded peaks (sustained motion, not a cut)"):
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "t (s)": (
+                                    round(record["time_mid_seconds"], 2)
+                                    if record.get("time_mid_seconds") is not None
+                                    else "not available"
+                                ),
+                                "distance": record.get("combined"),
+                                "local reference": record.get("local_reference"),
+                                "prominence": record.get("prominence_ratio"),
+                                "reason": record.get("reason"),
+                            }
+                            for record in rejected_peaks
+                        ]
+                    ),
+                    width="stretch",
+                    hide_index=True,
+                )
+
+    st.divider()
+    st.subheader("Evidence per boundary")
+    montages = document.get("boundaries", [])
+    if not montages:
+        st.info("This run produced no boundary montages.")
+        return
+
+    labels = current_labels(document)
+    boundary_map = {
+        entry["boundary_id"]: entry for entry in labels.get("boundaries", [])
+    }
+    index = st.slider(
+        "Boundary",
+        min_value=1,
+        max_value=len(montages),
+        value=1,
+        step=1,
+        key="boundary_index",
+    )
+    montage = montages[index - 1]
+    if montage.get("path") and Path(montage["path"]).exists():
+        montage_file = Path(montage["path"])
+        st.image(montage["path"], width="stretch")
+        st.download_button(
+            "Download montage (PNG)",
+            data=load_image(str(montage_file), montage_file.stat().st_mtime),
+            file_name=montage_file.name,
+            mime="image/png",
+            key=f"download_montage_{montage['boundary_id']}",
+        )
+    st.caption(
+        f"t={montage['time_mid_seconds']:.3f}s · "
+        f"strength={montage.get('combined')} · "
+        f"offset={montage['offsets_seconds']}"
+    )
+
+    existing = boundary_map.get(montage["boundary_id"], {})
+    columns = st.columns(3)
+    if columns[0].button("Real cut", width="stretch", key="boundary_real"):
+        persist_label(
+            document,
+            lambda document_labels: record_boundary_label(
+                document_labels,
+                boundary_id=montage["boundary_id"],
+                verdict="real_cut",
+            ),
+        )
+        st.rerun()
+    if columns[1].button("False positive", width="stretch", key="boundary_false"):
+        persist_label(
+            document,
+            lambda document_labels: record_boundary_label(
+                document_labels,
+                boundary_id=montage["boundary_id"],
+                verdict="false_positive",
+            ),
+        )
+        st.rerun()
+    if columns[2].button("Doubtful", width="stretch", key="boundary_unsure"):
+        persist_label(
+            document,
+            lambda document_labels: record_boundary_label(
+                document_labels,
+                boundary_id=montage["boundary_id"],
+                verdict="unsure",
+            ),
+        )
+        st.rerun()
+    st.caption(f"Current label: **{existing.get('verdict', 'unlabeled')}**")
+
+    labeled = sum(
+        1 for entry in labels.get("boundaries", []) if entry.get("verdict") != "unsure"
+    )
+    if labeled:
+        false_positives = sum(
+            1
+            for entry in labels.get("boundaries", [])
+            if entry.get("verdict") == "false_positive"
+        )
+        st.metric(
+            "Labelled boundaries",
+            f"{labeled} / {len(montages)}",
+            help=f"{false_positives} marked as false positive.",
+        )
+
+
+# -------------------------------------------------------------------- tab: distribu
+
+
+def tab_distributions(document: dict[str, Any], result: dict[str, Any]) -> None:
+    st.subheader("Distribution of one variable")
+    metric_keys = sorted(
+        key
+        for key in document["field_catalog"]
+        if result["shots"] and key in result["shots"][0]["metrics"]
+    )
+    metric = st.selectbox(
+        "Variable",
+        metric_keys,
+        index=metric_keys.index("variance_laplacian")
+        if "variance_laplacian" in metric_keys
+        else 0,
+    )
+    meta = document["field_catalog"][metric]
+    st.caption(
+        f"**{meta['label']}** · unit: `{meta['unit']}` · aggregation: "
+        f"`{meta['aggregation']}` · measured on: {meta['measured_on']}. {meta['description']}"
+    )
+
+    frame = pd.DataFrame(
+        {
+            "value": [shot["metrics"][metric] for shot in result["shots"]],
+            "status": [
+                STATUS_LABELS.get(shot["status"], shot["status"]) for shot in result["shots"]
+            ],
+            "shot": [shot["shot_id"] for shot in result["shots"]],
+        }
+    )
+    base = alt.Chart(frame)
+    histogram = (
+        base.mark_bar(opacity=0.75)
+        .encode(
+            x=alt.X("value:Q", bin=alt.Bin(maxbins=24), title=meta["label"]),
+            y=alt.Y("count()", title="shots"),
+            color=alt.Color("status:N", title="status"),
+            tooltip=["count()", "status"],
+        )
+        .properties(height=280)
+    )
+    st.altair_chart(histogram, width="stretch")
+
+    bounds = _bounds_for(result["normalization"], metric)
+    if bounds:
+        st.caption(
+            f"Ranges used in normalisation: `{bounds['method']}` · "
+            f"min={bounds['low']:.4f} · max={bounds['high']:.4f} · "
+            f"source=`{bounds['source']}`"
+        )
+        rules = pd.DataFrame({"x": [bounds["low"], bounds["high"]]})
+        rule_chart = (
+            alt.Chart(rules)
+            .mark_rule(strokeDash=[4, 4], color="#d62728")
+            .encode(x="x:Q")
+            .properties(height=280)
+        )
+        st.altair_chart((histogram + rule_chart), width="stretch")
+    else:
+        st.caption("This variable does not take part in the normalisation of any dimension.")
+
+    st.divider()
+    st.subheader("Scatter of two variables")
+    columns = st.columns(2)
+    x_metric = columns[0].selectbox("X axis", metric_keys, index=0, key="scatter_x")
+    y_metric = columns[1].selectbox(
+        "Y axis",
+        metric_keys,
+        index=min(len(metric_keys) - 1, metric_keys.index("instability"))
+        if "instability" in metric_keys
+        else 0,
+        key="scatter_y",
+    )
+    scatter_frame = pd.DataFrame(
+        {
+            "x": [shot["metrics"][x_metric] for shot in result["shots"]],
+            "y": [shot["metrics"][y_metric] for shot in result["shots"]],
+            "status": [
+                STATUS_LABELS.get(shot["status"], shot["status"]) for shot in result["shots"]
+            ],
+            "shot": [shot["shot_id"] for shot in result["shots"]],
+            "total": [shot["total_score"] for shot in result["shots"]],
+        }
+    )
+    scatter = (
+        alt.Chart(scatter_frame)
+        .mark_circle(size=70)
+        .encode(
+            x=alt.X("x:Q", title=document["field_catalog"][x_metric]["label"]),
+            y=alt.Y("y:Q", title=document["field_catalog"][y_metric]["label"]),
+            color=alt.Color("status:N", title="status"),
+            tooltip=["shot", "status", "total", "x", "y"],
+        )
+        .properties(height=320)
+        .interactive()
+    )
+    st.altair_chart(scatter, width="stretch")
+    st.caption(
+        f"X: {document['field_catalog'][x_metric]['unit']} · "
+        f"Y: {document['field_catalog'][y_metric]['unit']}. "
+        "Color = status after gates and quality floor."
+    )
+
+
+def _bounds_for(normalization: dict[str, Any], metric: str) -> dict[str, Any] | None:
+    for dimension in normalization.values():
+        for group in ("components", "fallback_components"):
+            for component in dimension[group].values():
+                if component["metric"] == metric:
+                    return component
+    return None
+
+
+# ------------------------------------------------------------------------ tab: summary
+
+
+def tab_summary(document: dict[str, Any], result: dict[str, Any]) -> None:
+    summary = result["summary"]
+    st.subheader("Run summary")
+    left, right = st.columns([3, 2])
+    with left:
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {"field": "Shots", "value": str(summary["total_shots"])},
+                    {"field": "Passing gates", "value": str(summary["passed_gates"])},
+                    {"field": "Selected", "value": str(summary["selected"])},
+                    {
+                        "field": "Passing, not chosen",
+                        "value": str(summary["passing_unselected"]),
+                    },
+                    {
+                        "field": "Rejected by gate",
+                        "value": str(summary["rejected_gate"]),
+                    },
+                    {"field": "Below quality floor", "value": str(summary["rejected_floor"])},
+                    {"field": "Preset", "value": str(summary["preset"])},
+                    {
+                        "field": "Diversity",
+                        "value": f"{summary['diversity_weight']:.2f}",
+                    },
+                    {
+                        "field": "Best score",
+                        "value": f"{summary['top_score']:.4f}",
+                    },
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+    with right:
+        selected = result["selected"]
+        if selected:
+            st.markdown("**Top-N**")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "rank": shot["rank"],
+                            "shot": shot["shot_id"],
+                            "start": round(shot["start_time_seconds"], 2),
+                            "end": round(shot["end_time_seconds"], 2),
+                            "score": round(shot["total_score"], 4),
+                        }
+                        for shot in selected
+                    ]
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+        if summary["displaced_by_diversity"]:
+            st.caption(
+                "Displaced by diversity: "
+                + ", ".join(summary["displaced_by_diversity"])
+            )
+
+    st.divider()
+    st.markdown("**How to read this**")
+    st.markdown(
+        "- The score is a weighted blend of 8 dimensions, each normalised with "
+        "the ranges shown in *Distributions*.\n"
+        "- A shot can pass the gates and still miss the Top-N: that is not a rejection, "
+        "it is competition.\n"
+        "- `initial_uncalibrated` means the thresholds are a hypothesis, not a measured "
+        "truth. Level-A and level-B labels are what allow correcting them.\n"
+        "- None of this is an editorial judgement: it is a technical draft."
+    )
+
+    st.divider()
+    st.subheader("Evaluation against your labels")
+    evaluation = document.get("evaluation")
+    if evaluation is None:
+        st.info(
+            "This run was generated without labels.json. Label shots in *Ranking and gates* and "
+            "re-run the CLI with `--labels` to get precision, recall and "
+            "NDCG."
+        )
+        return
+    if evaluation["status"] != "ok":
+        st.warning("Insufficient labels: " + "; ".join(evaluation["warnings"]))
+        return
+    metrics = evaluation["metrics"]
+    columns = st.columns(4)
+    columns[0].metric(
+        "Precision@N",
+        "—" if metrics["precision_at_n"] is None else f"{metrics['precision_at_n']:.2f}",
+    )
+    columns[1].metric(
+        "Recall of 'keep'",
+        "—" if metrics["recall_keep"] is None else f"{metrics['recall_keep']:.2f}",
+    )
+    columns[2].metric(
+        "NDCG@N",
+        "—" if metrics["ndcg_at_n"] is None else f"{metrics['ndcg_at_n']:.2f}",
+    )
+    columns[3].metric(
+        "Pairwise accuracy",
+        "—"
+        if evaluation["pairwise"]["accuracy"] is None
+        else f"{evaluation['pairwise']['accuracy']:.0%}",
+    )
+    if evaluation["gate_diagnostics"]:
+        st.markdown("**Gates that reject shots you would keep**")
+        st.dataframe(
+            pd.DataFrame(evaluation["gate_diagnostics"]),
+            hide_index=True,
+            width="stretch",
+        )
+    st.markdown("**Which dimension best separates your judgement**")
+    st.dataframe(
+        pd.DataFrame(evaluation["dimension_separation"]),
+        hide_index=True,
+        width="stretch",
+    )
+
+
+# -------------------------------------------------------------------------- tab: audit
+
+
+def tab_audit(
+    document: dict[str, Any], result: dict[str, Any], config: dict[str, Any]
+) -> None:
+    st.subheader("Audit")
+    columns = st.columns(2)
+    with columns[0]:
+        st.markdown("**Pipeline**")
+        st.json(document["pipeline"], expanded=False)
+        st.markdown("**Source**")
+        st.json(document["source"], expanded=False)
+    with columns[1]:
+        st.markdown("**Artifacts**")
+        st.json(document["artifacts"], expanded=False)
+        st.markdown("**Analysis resolution**")
+        st.json(document["analysis_resolution"], expanded=False)
+
+    st.divider()
+    st.subheader("Active config")
+    st.caption(
+        "This is exactly the configuration that reproduces the current ranking. "
+        "Download it from the sidebar and pass it with `--config`."
+    )
+    st.json(config, expanded=False)
+
+    st.divider()
+    st.subheader("Field catalog")
+    st.caption(
+        "Each variable declares unit, transform, aggregation and measurement resolution."
+    )
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "variable": key,
+                    "label": value["label"],
+                    "unit": value["unit"],
+                    "aggregation": value["aggregation"],
+                    "measured on": value["measured_on"],
+                    "description": value["description"],
+                }
+                for key, value in document["field_catalog"].items()
+            ]
+        ),
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.divider()
+    st.subheader("Normalisation applied")
+    normalization_rows = []
+    for entry in result["normalization"].values():
+        for group in ("components", "fallback_components"):
+            for component in entry[group].values():
+                normalization_rows.append(
+                    {
+                        "dimension": entry["label"],
+                        "component": component["label"],
+                        "variable": component["metric"],
+                        "mode": component["mode"],
+                        "method": component["method"],
+                        "min": round(float(component["low"]), 5),
+                        "max": round(float(component["high"]), 5),
+                        "source": component["source"],
+                        "calibration": component["calibration"],
+                        "note": component.get("fallback_reason", ""),
+                    }
+                )
+    st.dataframe(pd.DataFrame(normalization_rows), hide_index=True, width="stretch")
+
+    st.divider()
+    audit_path = document["artifacts"].get("audit_json")
+    if audit_path and Path(audit_path).exists():
+        st.download_button(
+            "Download audit.json",
+            data=Path(audit_path).read_bytes(),
+            file_name="audit.json",
+            mime="application/json",
+        )
+
+
+main()
